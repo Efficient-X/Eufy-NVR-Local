@@ -13,13 +13,20 @@ def coordinator_type():
     source = Path(__file__).resolve().parents[1] / "custom_components/eufy_nvr/coordinator.py"
     tree = ast.parse(source.read_text())
     original = next(node for node in tree.body if isinstance(node, ast.ClassDef))
-    methods = [node for node in original.body if isinstance(node, ast.AsyncFunctionDef)
-               and node.name in {"async_prime_frames", "async_prime_frames_forever"}]
+    methods = [
+        node for node in original.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name in {
+            "async_prime_frames", "async_prime_frames_forever",
+            "_async_update_data", "discard_frame",
+        }
+    ]
     wrapper = ast.ClassDef(name="Coordinator", bases=[], keywords=[], body=methods,
                            decorator_list=[])
     module = ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[]))
     namespace = {
         "asyncio": asyncio, "Go2RtcError": RuntimeError,
+        "UpdateFailed": ValueError, "Any": object,
         "_LOGGER": logging.getLogger(__name__),
         "FRAME_PRIME_INTERVAL": 300, "FRAME_PRIME_RETRY_INITIAL": 5,
         "FRAME_PRIME_RETRY_MAX": 60, "SHARED_GRID_STREAM": "eufy_shared_grid",
@@ -97,3 +104,40 @@ async def test_legacy_failed_capture_is_not_marked_primed():
     instance.async_get_frame = capture
     assert await instance.async_prime_frames() == 1
     assert instance._primed_streams == {"eufy_b"}
+
+
+@pytest.mark.asyncio
+async def test_confirmed_stream_removal_discards_only_the_removed_frame():
+    coordinator, _ = coordinator_type()
+    instance = coordinator()
+    instance.data = {"eufy_a": {}, "eufy_b": {}}
+    instance._primed_streams = set(instance.data)
+    discarded = []
+    instance._frame_cache = SimpleNamespace(discard=discarded.append)
+
+    async def get_streams():
+        return {"eufy_b": {}}
+
+    instance._client = SimpleNamespace(async_get_streams=get_streams, url="fake")
+    assert await instance._async_update_data() == {"eufy_b": {}}
+    assert discarded == ["eufy_a"]
+    assert instance._primed_streams == {"eufy_b"}
+
+
+@pytest.mark.asyncio
+async def test_failed_inventory_poll_does_not_discard_frames():
+    coordinator, _ = coordinator_type()
+    instance = coordinator()
+    instance.data = {"eufy_a": {}}
+    instance._primed_streams = set(instance.data)
+    discarded = []
+    instance._frame_cache = SimpleNamespace(discard=discarded.append)
+
+    async def get_streams():
+        raise RuntimeError("synthetic inventory failure")
+
+    instance._client = SimpleNamespace(async_get_streams=get_streams, url="fake")
+    with pytest.raises(ValueError, match="synthetic inventory failure"):
+        await instance._async_update_data()
+    assert discarded == []
+    assert instance._primed_streams == {"eufy_a"}
