@@ -90,6 +90,11 @@ class EufyNvrCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         except Go2RtcError as err:
             raise UpdateFailed(str(err)) from err
 
+        # Invalidate only after a successful inventory poll. Transport errors
+        # do not mean that a stream was removed.
+        for stream in (self.data or {}).keys() - streams.keys():
+            self.discard_frame(stream)
+
         _LOGGER.debug(
             "Discovered %d eufy stream(s) from %s: %s",
             len(streams),
@@ -130,6 +135,8 @@ class EufyNvrCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             return 0
         self._primed_streams.intersection_update(current)
         for stream in sorted(current - self._primed_streams):
+            if stream not in (self.data or {}):
+                continue
             try:
                 await self.async_get_frame(stream)
             except (Go2RtcError, TimeoutError):

@@ -39,11 +39,13 @@ class SnapshotCache:
         self._cache: OrderedDict[
             Hashable, tuple[float, float, bytes | None]
         ] = OrderedDict()
+        self._foreground: dict[Hashable, set[object]] = {}
         self._refresh_tasks: dict[Hashable, asyncio.Task[None]] = {}
 
     def clear(self) -> None:
         """Discard cached images, for example when the camera is unavailable."""
         self._cache.clear()
+        self._foreground.clear()
         for task in self._refresh_tasks.values():
             task.cancel()
         self._refresh_tasks.clear()
@@ -51,6 +53,7 @@ class SnapshotCache:
     def discard(self, key: Hashable) -> None:
         """Discard one cache entry without affecting the other cameras."""
         self._cache.pop(key, None)
+        self._foreground.pop(key, None)
         if task := self._refresh_tasks.pop(key, None):
             task.cancel()
 
@@ -69,28 +72,34 @@ class SnapshotCache:
         if hit:
             return image
 
-        async with asyncio.timeout(self._timeout):
-            async with self._lock:
-                now = self._clock()
-                hit, image = self._cached(key, now, capture)
-                if hit:
+        # Track waiting callers as well as the active capture. Removing a key
+        # detaches this group; rediscovery creates a different group.
+        pending = self._foreground.setdefault(key, set())
+        request = object()
+        pending.add(request)
+        try:
+            async with asyncio.timeout(self._timeout):
+                async with self._lock:
+                    if self._foreground.get(key) is not pending:
+                        return None
+                    hit, image = self._cached(key, self._clock(), capture)
+                    if hit:
+                        return image
+                    try:
+                        image = await capture()
+                    except Exception:
+                        if self._foreground.get(key) is not pending:
+                            return None
+                        self._remember(key, None)
+                        raise
+                    if self._foreground.get(key) is not pending:
+                        return None
+                    self._remember(key, image)
                     return image
-                stale = self._cache.get(key)
-                try:
-                    image = await capture()
-                except Exception:
-                    if stale is not None and stale[2]:
-                        self._cache[key] = (now + self._failure_ttl, stale[1], stale[2])
-                        self._cache.move_to_end(key)
-                        return stale[2]
-                    self._remember(key, None)
-                    raise
-                if image is None and stale is not None and stale[2]:
-                    self._cache[key] = (now + self._failure_ttl, stale[1], stale[2])
-                    self._cache.move_to_end(key)
-                    return stale[2]
-                self._remember(key, image)
-                return image
+        finally:
+            pending.discard(request)
+            if not pending and self._foreground.get(key) is pending:
+                self._foreground.pop(key, None)
 
     def _cached(
         self,
@@ -99,12 +108,17 @@ class SnapshotCache:
         capture: Callable[[], Awaitable[bytes | None]],
     ) -> tuple[bool, bytes | None]:
         """Read cache state without yielding so stale responses never queue."""
-        for expired in [
-            cache_key
-            for cache_key, (_, stale_until, _) in self._cache.items()
+        for expired, fresh_until in [
+            (cache_key, fresh_until)
+            for cache_key, (fresh_until, stale_until, _) in self._cache.items()
             if stale_until <= now
         ]:
-            del self._cache[expired]
+            if fresh_until > now:
+                # A failed refresh may span the original image's stale limit.
+                # Keep its cooldown without serving the expired image.
+                self._cache[expired] = (fresh_until, fresh_until, None)
+            else:
+                del self._cache[expired]
         if key not in self._cache:
             return False, None
         fresh_until, stale_until, image = self._cache[key]
@@ -140,41 +154,45 @@ class SnapshotCache:
         self, key: Hashable, capture: Callable[[], Awaitable[bytes | None]]
     ) -> None:
         """Refresh one stale image serially; errors are represented by cooldown."""
+        task = asyncio.current_task()
+        stale = self._cache.get(key)
         try:
             async with asyncio.timeout(self._timeout):
                 async with self._lock:
                     now = self._clock()
                     stale = self._cache.get(key)
-                    if stale is None or stale[1] <= now:
-                        return
-                    if stale[0] > now:
+                    if (
+                        self._refresh_tasks.get(key) is not task
+                        or stale is None or stale[1] <= now or stale[0] > now
+                    ):
                         return
                     try:
                         image = await capture()
                     except Exception:
-                        self._cache[key] = (
-                            now + self._failure_ttl, stale[1], stale[2]
-                        )
-                        self._cache.move_to_end(key)
+                        image = None
+                    if self._refresh_tasks.get(key) is not task:
                         return
                     if image is None:
-                        self._cache[key] = (
-                            now + self._failure_ttl, stale[1], stale[2]
-                        )
-                        self._cache.move_to_end(key)
-                        return
-                    self._remember(key, image)
+                        self._remember_refresh_failure(key, stale)
+                    else:
+                        self._remember(key, image)
         except TimeoutError:
-            # A foreground call already received the stale image. Leave it in
-            # place and allow another bounded refresh after the cooldown.
-            async with self._lock:
-                now = self._clock()
-                stale = self._cache.get(key)
-                if stale is not None and stale[1] > now:
-                    self._cache[key] = (
-                        now + self._failure_ttl, stale[1], stale[2]
-                    )
-                    self._cache.move_to_end(key)
+            if (
+                self._refresh_tasks.get(key) is task
+                and stale is not None and self._cache.get(key) is stale
+            ):
+                self._remember_refresh_failure(key, stale)
+
+    def _remember_refresh_failure(
+        self, key: Hashable, stale: tuple[float, float, bytes | None]
+    ) -> None:
+        """Start cooldown at failure completion without extending image life."""
+        now = self._clock()
+        if stale[1] <= now:
+            self._remember(key, None)
+            return
+        self._cache[key] = (now + self._failure_ttl, stale[1], stale[2])
+        self._cache.move_to_end(key)
 
     def _remember(self, key: Hashable, image: bytes | None) -> None:
         ttl = self._ttl if image else self._failure_ttl

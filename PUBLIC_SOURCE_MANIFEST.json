@@ -253,8 +253,8 @@
       "size": 2249
     },
     "custom_components/eufy_nvr/coordinator.py": {
-      "sha256": "120bd86a5c3fc7bffc90a7d69569f6524821d4cb3f1ae867800daa5c1f744b06",
-      "size": 6122
+      "sha256": "07d265d537e5e3ded07268c75cf3b1960840df9c4df26c23b1fcad5683f31dbc",
+      "size": 6427
     },
     "custom_components/eufy_nvr/diagnostics.py": {
       "sha256": "c353158a2af8325a26135242003044dd91f386dce118a799a55929a9225a0b50",
@@ -273,8 +273,8 @@
       "size": 474
     },
     "custom_components/eufy_nvr/snapshot.py": {
-      "sha256": "cf12186f09cba88ccab5bec030df583cd4c75e1a6c1b1f553c31dda3f58f7bf0",
-      "size": 7501
+      "sha256": "35506369fe0f207d129f96a3df01d36246b40a97720525ac51e91e75a921cf7d",
+      "size": 8257
     },
     "custom_components/eufy_nvr/strings.json": {
       "sha256": "fe3cffbd34ce760ef5eb6973b0d71818ef6e610bbdea7732d4257f1057c85aa8",
@@ -657,8 +657,8 @@
       "size": 7531
     },
     "tests/test_hardening_snapshot.py": {
-      "sha256": "8083c76e2502d3eba055c9122698c550871a6606d19d53941191240905967ec6",
-      "size": 5415
+      "sha256": "4ed24eb0ab7c43e66b01db464e4d75e346f673face75b3c093628f6a4134b580",
+      "size": 9968
     },
     "tests/test_image_inventory.py": {
       "sha256": "9523192fbdc82caed3e0b2c3f4ecb14a0dffd49c56af09616ec56d5c17332728",
@@ -749,8 +749,8 @@
       "size": 5655
     },
     "tests/test_shared_grid_priming.py": {
-      "sha256": "fc68c3b846c96fab213fdf4548505e808cc19ac8eff60e0f6b93688f3cd1f9b6",
-      "size": 3567
+      "sha256": "8d2733dfe94087002f6effd3840949c0d1cc2a44e0170dfd8dd259459706f83f",
+      "size": 5069
     },
     "tests/test_shared_tiles.mjs": {
       "sha256": "db0fee5e339958d4f4b2477d99260dd88583b11937d8031643c0be5dbe25267d",

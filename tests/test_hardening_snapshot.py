@@ -1,5 +1,6 @@
 """Async snapshot helper tests; no Home Assistant runtime or hardware required."""
 import asyncio
+import unittest
 import importlib.util
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -159,3 +160,115 @@ async def test_discard_removes_only_one_camera():
 def test_invalid_cache_limits(options):
     with pytest.raises(ValueError):
         SnapshotCache(**options)
+
+
+class SnapshotInventoryRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_discard_invalidates_active_and_queued_foreground_calls(self):
+        for invalidate in ("discard", "clear"):
+            with self.subTest(invalidate=invalidate):
+                cache = SnapshotCache()
+                started, release = asyncio.Event(), asyncio.Event()
+                old_calls = 0
+
+                async def old_capture():
+                    nonlocal old_calls
+                    old_calls += 1
+                    started.set()
+                    await release.wait()
+                    return b"old"
+
+                async def new_capture():
+                    return b"new"
+
+                active = asyncio.create_task(cache.async_get("camera", old_capture))
+                await started.wait()
+                queued = asyncio.create_task(cache.async_get("camera", old_capture))
+                await asyncio.sleep(0)
+                if invalidate == "discard":
+                    cache.discard("camera")
+                else:
+                    cache.clear()
+                next_call = asyncio.create_task(cache.async_get("camera", new_capture))
+                release.set()
+                self.assertIsNone(await active)
+                self.assertIsNone(await queued)
+                self.assertEqual(await next_call, b"new")
+                self.assertEqual(old_calls, 1)
+
+    async def test_discard_does_not_restore_frame_if_refresh_ignores_cancellation(self):
+        now = [0.0]
+        cache = SnapshotCache(ttl=1.0, clock=lambda: now[0])
+        started, finished = asyncio.Event(), asyncio.Event()
+
+        async def first():
+            return b"first"
+
+        async def old_refresh():
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                finished.set()
+                return b"removed"
+
+        async def replacement():
+            return b"other camera"
+
+        self.assertEqual(await cache.async_get("camera", first), b"first")
+        now[0] = 1.5
+        self.assertEqual(await cache.async_get("camera", old_refresh), b"first")
+        await started.wait()
+        cache.discard("camera")
+        await finished.wait()
+        self.assertEqual(await cache.async_get("camera", replacement), b"other camera")
+
+    async def test_slow_refresh_failure_starts_cooldown_when_it_finishes(self):
+        for raise_error in (True, False):
+            with self.subTest(raise_error=raise_error):
+                now = [0.0]
+                cache = SnapshotCache(
+                    ttl=1.0, stale_ttl=30.0, failure_ttl=0.5, clock=lambda: now[0]
+                )
+                called = asyncio.Event()
+                tries = 0
+
+                async def seed():
+                    return b"last good"
+
+                async def failing():
+                    nonlocal tries
+                    tries += 1
+                    now[0] += 2.0
+                    called.set()
+                    if raise_error:
+                        raise RuntimeError("synthetic snapshot failure")
+                    return None
+
+                self.assertEqual(await cache.async_get("camera", seed), b"last good")
+                now[0] = 2.0
+                self.assertEqual(await cache.async_get("camera", failing), b"last good")
+                await called.wait()
+                await asyncio.sleep(0)
+                self.assertEqual(await cache.async_get("camera", failing), b"last good")
+                await asyncio.sleep(0)
+                self.assertEqual(tries, 1)
+                now[0] = 4.51
+                self.assertEqual(await cache.async_get("camera", failing), b"last good")
+                await asyncio.sleep(0)
+                self.assertEqual(tries, 2)
+
+    async def test_cooldown_does_not_extend_stale_image_lifetime(self):
+        now = [0.0]
+        cache = SnapshotCache(
+            ttl=1.0, stale_ttl=3.0, failure_ttl=0.5, clock=lambda: now[0]
+        )
+        capture = AsyncMock(side_effect=[b"old", None, b"new"])
+        self.assertEqual(await cache.async_get("camera", capture), b"old")
+        now[0] = 2.9
+        self.assertEqual(await cache.async_get("camera", capture), b"old")
+        await asyncio.gather(*cache._refresh_tasks.values())
+        now[0] = 3.1
+        self.assertIsNone(await cache.async_get("camera", capture))
+        self.assertEqual(capture.await_count, 2)
+        now[0] = 3.5
+        self.assertEqual(await cache.async_get("camera", capture), b"new")
